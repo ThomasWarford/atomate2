@@ -98,7 +98,12 @@ class CalculationInput(BaseModel):
     @classmethod
     def cleanup_dft(cls, dft: dict) -> dict:
         """Convert UKS strings to UKS=True."""
-        if any(v.upper() == "UKS" for v in dft.values()):
+        # isinstance guard: Cp2kOutput.parse_dft_params() fills this dict with ints, bools,
+        # floats, None, lists and nested dicts as well as strings (e.g. Multiplicity=1,
+        # Self-interaction_correction_(SIC)=False, cutoffs={...}), so a bare v.upper() raises
+        # AttributeError on the first non-string value and kills the task-document parse for
+        # every CP2K run that completes successfully.
+        if any(isinstance(v, str) and v.upper() == "UKS" for v in dft.values()):
             dft["UKS"] = True
         return dft
 
@@ -594,6 +599,18 @@ def _parse_trajectory(cp2k_output: Cp2kOutput) -> Trajectory | None:
         s.lattice == cp2k_output.initial_structure.lattice
         for s in cp2k_output.structures
     )
+    # parse_energy_file returns COLUMNS -- {"step": [...], "temp": [...], ...} -- but
+    # Trajectory.from_structures wants ROWS, one dict per frame. Passing the column dict
+    # straight through makes pymatgen compare len(dict) (the key count, 6) against the frame
+    # count and raise "Size of the frame properties 6 does not equal the number of frames N"
+    # for every CP2K MD run with an .ener file. Transpose; if the columns do not line up with
+    # the frames, drop them rather than mislabel which energy belongs to which structure.
+    n_frames = len(cp2k_output.structures)
+    if data:
+        if all(len(col) == n_frames for col in data.values()):
+            data = [{k: col[idx] for k, col in data.items()} for idx in range(n_frames)]
+        else:
+            data = None
     return Trajectory.from_structures(
         cp2k_output.structures, constant_lattice=constant_lattice, frame_properties=data
     )
